@@ -62,7 +62,13 @@ from telegram.ext import (
     filters
 )
 
-from agent_engine import AgentEngine, firmar_documento_pdf, ejecutar_accion_confirmada, PENDING_CONFIRMATIONS
+from agent_engine import (
+    AgentEngine,
+    firmar_documento_pdf,
+    ejecutar_accion_confirmada,
+    controlar_agy_remoto,
+    PENDING_CONFIRMATIONS,
+)
 from agent_executor import cancel_running_tasks
 from memory_manager import resumir_memoria_personal
 from usage_tracker import obtener_resumen_consumo
@@ -146,6 +152,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "  • 📄 <b>Archivos y Documentos:</b> Búsqueda en Google Drive o OneDrive y envío directo a Telegram.\n"
         "  • ⚡ <b>Control del Sistema:</b> Estado de batería, CPU, RAM y capturas de pantalla al instante.\n\n"
         "<b>Comandos útiles:</b>\n"
+        "  • /remoto: Encender, apagar o ver estado de AGY Control Remoto.\n"
+        "  • /memoria: Ver todo lo que el asistente recuerda sobre ti.\n"
+        "  • /costo: Consultar consumo de tokens y costo estimado.\n"
         "  • /proyecto: Ver o cambiar el proyecto activo de trabajo.\n"
         "  • /cancelar o /stop: Aborta cualquier tarea en curso al instante.\n\n"
         "Puedes escribirme o enviarme notas de voz 🎙️ libremente."
@@ -348,6 +357,32 @@ async def costo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(obtener_resumen_consumo(), parse_mode=ParseMode.HTML)
 
 
+def _build_agy_remote_markup() -> InlineKeyboardMarkup:
+    """Botones inline para encender, apagar o refrescar agy remote-control."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🟢 Encender AGY Remoto", callback_data="agy_rem:start"),
+            InlineKeyboardButton("🔴 Apagar AGY Remoto", callback_data="agy_rem:stop"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Actualizar estado", callback_data="agy_rem:status"),
+        ],
+    ])
+
+
+async def remoto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Comando /remoto o /agyremoto para controlar `agy remote-control` desde Telegram."""
+    user = update.effective_user
+    if not is_authorized(user.id):
+        return
+    status_msg = await asyncio.to_thread(controlar_agy_remoto, "status")
+    await update.message.reply_text(
+        status_msg,
+        parse_mode=ParseMode.HTML,
+        reply_markup=_build_agy_remote_markup(),
+    )
+
+
 async def send_confirmation_prompt(update: Update, user_id: int, pending_conf: dict):
     """Envía botones de confirmación para una acción sensible."""
     if not pending_conf:
@@ -545,6 +580,18 @@ async def handle_confirmation_callback(update: Update, context: ContextTypes.DEF
         PENDING_CONFIRMATIONS.pop(action_id, None)
         PENDING_USER_CONFIRM.pop(user_id, None)
         await query.edit_message_text("❎ <b>Acción cancelada.</b> No se realizó ningún cambio.", parse_mode=ParseMode.HTML)
+    elif data.startswith("agy_rem:"):
+        act = data.split(":", 1)[1]
+        res = await asyncio.to_thread(controlar_agy_remoto, act)
+        try:
+            await query.edit_message_text(
+                res,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_agy_remote_markup(),
+            )
+        except Exception as e:
+            if "message is not modified" not in str(e).lower():
+                logger.warning(f"Error actualizando panel AGY remoto: {e}")
 
 
 def _parse_pin_and_search(text: str):
@@ -877,6 +924,8 @@ def main():
     app.add_handler(CommandHandler("memoria", memoria_command))
     app.add_handler(CommandHandler("costo", costo_command))
     app.add_handler(CommandHandler("consumo", costo_command))
+    app.add_handler(CommandHandler("remoto", remoto_command))
+    app.add_handler(CommandHandler("agyremoto", remoto_command))
     app.add_handler(CommandHandler("proyecto", proyecto_command))
     app.add_handler(CommandHandler("proyectos", proyecto_command))
     app.add_handler(CommandHandler("cancelar", cancel_command))

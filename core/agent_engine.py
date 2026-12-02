@@ -932,6 +932,84 @@ def trabajar_en_proyecto_antigravity(nombre_proyecto: str, instruccion_o_tarea: 
         return f"Error trabajando en el proyecto '{nombre_proyecto}': {e}"
 
 
+def _find_agy_exe() -> str:
+    """Localiza el ejecutable `agy.exe` de Antigravity CLI en el sistema."""
+    import shutil
+    exe = shutil.which("agy")
+    if exe:
+        return exe
+    cand = os.path.join(USER_HOME, "AppData", "Local", "agy", "bin", "agy.exe")
+    if os.path.exists(cand):
+        return cand
+    return ""
+
+
+def controlar_agy_remoto(accion: str = "status") -> str:
+    """Enciende, apaga o consulta el estado del servicio `agy remote-control` (acceso web desde https://antigravity.google.com).
+    Siempre inicia en modo `--session` para que permanezca apagado al reiniciar la PC.
+
+    Args:
+        accion: Acción a ejecutar: 'encender' (o 'start'), 'apagar' (o 'stop'), o 'status' (por defecto).
+    """
+    agy_exe = _find_agy_exe()
+    if not agy_exe:
+        return "[ERROR: No se encontró 'agy.exe' instalado en esta PC.]"
+
+    act = (accion or "status").strip().lower()
+    instance_name = os.getenv("AGY_REMOTE_NAME", "PC-CLI").strip() or "PC-CLI"
+
+    try:
+        if act in ("encender", "on", "start", "activar", "iniciar", "prender"):
+            res = subprocess.run(
+                [agy_exe, "remote-control", "start", "--name", instance_name, "--session"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=30, creationflags=NO_WINDOW_FLAG
+            )
+            st = subprocess.run(
+                [agy_exe, "remote-control", "status"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=15, creationflags=NO_WINDOW_FLAG
+            )
+            out_st = ((st.stdout or "") + "\n" + (st.stderr or "")).strip()
+            if res.returncode != 0:
+                err_msg = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+                return f"[ERROR al encender agy remote-control (Código {res.returncode})]: {err_msg}"
+            return (
+                f"🟢 <b>AGY Control Remoto ENCENDIDO</b> (instancia: <code>{instance_name}</code>, solo esta sesión).\n"
+                f"🌐 Conéctate desde tu celular en: https://antigravity.google.com\n"
+                f"📋 {out_st}"
+            )
+
+        if act in ("apagar", "off", "stop", "desactivar", "detener"):
+            res = subprocess.run(
+                [agy_exe, "remote-control", "stop"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=20, creationflags=NO_WINDOW_FLAG
+            )
+            st = subprocess.run(
+                [agy_exe, "remote-control", "status"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=15, creationflags=NO_WINDOW_FLAG
+            )
+            out_st = ((st.stdout or "") + "\n" + (st.stderr or "")).strip()
+            if res.returncode != 0 and "not registered" not in out_st.lower() and "not running" not in out_st.lower():
+                err_msg = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+                return f"[ERROR al apagar agy remote-control]: {err_msg}"
+            return f"🔴 <b>AGY Control Remoto APAGADO.</b>\n📋 {out_st}"
+
+        st = subprocess.run(
+            [agy_exe, "remote-control", "status"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, creationflags=NO_WINDOW_FLAG
+        )
+        out_st = ((st.stdout or "") + "\n" + (st.stderr or "")).strip()
+        is_off = any(k in out_st.lower() for k in ("not running", "not registered", "stopped", "no daemon"))
+        badge = "🔴 APAGADO" if is_off else "🟢 ENCENDIDO"
+        return f"Estado de AGY Control Remoto: <b>{badge}</b>\n📋 {out_st}"
+    except Exception as e:
+        return f"[ERROR ejecutando agy remote-control: {e}]"
+
+
 def _resolve_firmar_pdf_command() -> list:
     """Resuelve el ejecutable o módulo local de firmar-pdf si está instalado."""
     import shutil
@@ -1339,6 +1417,9 @@ PAUTAS CRUCIALES DE INTERACCIÓN:
 7. CONFIRMACIÓN OBLIGATORIA DE ACCIONES SENSIBLES:
    - Las herramientas `apagar_pc`, `reiniciar_pc`, `cerrar_aplicaciones_abiertas` y `enviar_correo_gmail` requieren confirmación explícita del usuario. Invócalas con `confirmado=False` y detente cuando devuelvan `[CONFIRMACION_REQUERIDA:...]`.
 
+8. CONTROL DE `agy remote-control`:
+   - Si el usuario pide encender, apagar o ver el estado de `agy remote-control` / AGY remoto, usa `controlar_agy_remoto(accion="encender"|"apagar"|"status")`.
+
 REGLA DE ORO ANTI-ALUCINACIÓN:
 Nunca afirmes haber ejecutado una acción en la computadora o en la web si no ejecutaste exitosamente la herramienta correspondiente en este turno.
 """
@@ -1380,6 +1461,7 @@ class AgentEngine:
             leer_google_doc,
             escribir_en_google_doc,
             consultar_consumo_api,
+            controlar_agy_remoto,
             responder_con_audio,
             transcribir_archivo_multimedia,
             investigacion_profunda,

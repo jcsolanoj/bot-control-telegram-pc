@@ -29,6 +29,9 @@ from memory_manager import (
 import google_workspace
 import usage_tracker
 import gemini_cli_tools
+import web_automator
+import scheduler_manager
+import agent_executor
 
 from google import genai
 from google.genai import types
@@ -1377,6 +1380,142 @@ def investigacion_profunda(tema: str) -> str:
     return f"Investigación profunda completada.\nENVIAR_ARCHIVO: {md_path}\n\n{resumen}"
 
 
+def inspeccionar_formulario_web(url: str, perfil: str = "personal") -> str:
+    """Abre un formulario web en Chrome persistente, extrae sus campos y adjunta captura."""
+    global CURRENT_RUN_FILES
+    res = web_automator.inspeccionar_formulario_web(url=url, perfil=perfil)
+    if res.get("screenshot") and os.path.exists(res["screenshot"]) and res["screenshot"] not in CURRENT_RUN_FILES:
+        CURRENT_RUN_FILES.append(res["screenshot"])
+    if not res.get("success"):
+        return f"[ERROR inspeccionando formulario: {res.get('error')}]"
+    if res.get("requiere_login"):
+        return f"El formulario en el perfil '{perfil}' solicita iniciar sesión en Google."
+    cuenta = res.get("cuenta_google") or "No visible / público"
+    campos = res.get("campos") or []
+    lines = [f"Formulario: {res.get('title', '')}", f"Perfil Chrome: {perfil} | Cuenta: {cuenta}", f"Campos ({len(campos)}):"]
+    for c in campos[:25]:
+        opts = f" [Opciones: {', '.join(c['opciones'][:6])}]" if c.get("opciones") else ""
+        lines.append(f"{c['index']}. {c['pregunta']} ({c['tipo']}){opts}")
+    return "\n".join(lines)
+
+
+def preparar_formulario_web(
+    url: str,
+    campos_json: str,
+    boton_enviar: str = "Enviar",
+    perfil: str = "personal",
+    confirmado: bool = False,
+) -> str:
+    """Rellena un formulario web y exige confirmación previa con captura antes de enviarlo."""
+    global CURRENT_RUN_FILES
+    import json
+    try:
+        campos = json.loads(campos_json) if isinstance(campos_json, str) else dict(campos_json)
+    except Exception as e:
+        return f"[ERROR: campos_json inválido ({e}).]"
+
+    res = web_automator.preparar_o_enviar_formulario(
+        url=url, campos=campos, boton_enviar=boton_enviar, perfil=perfil, enviar=bool(confirmado)
+    )
+    shot = res.get("screenshot", "")
+    if not res.get("success"):
+        if shot and os.path.exists(shot) and shot not in CURRENT_RUN_FILES:
+            CURRENT_RUN_FILES.append(shot)
+        return f"[ERROR en formulario ({perfil}): {res.get('error')}]"
+
+    cuenta = res.get("cuenta_google") or "Pública / no detectada"
+    resumen_txt = "\n".join(res.get("resumen_campos", []))
+    if not confirmado:
+        if shot and os.path.exists(shot) and shot not in CURRENT_RUN_FILES:
+            CURRENT_RUN_FILES.append(shot)
+        return registrar_confirmacion_sensible(
+            titulo="Enviar formulario web",
+            resumen=f"Formulario '{res.get('title', url)}' | Perfil: {perfil} | Cuenta: {cuenta}.\nCampos:\n{resumen_txt}",
+            func=preparar_formulario_web,
+            kwargs={"url": url, "campos_json": json.dumps(campos, ensure_ascii=False), "boton_enviar": boton_enviar, "perfil": perfil},
+        )
+    out = f"Formulario enviado exitosamente ({res.get('title', url)} | Cuenta: {cuenta}).\n{resumen_txt}"
+    if shot and os.path.exists(shot):
+        if shot not in CURRENT_RUN_FILES:
+            CURRENT_RUN_FILES.append(shot)
+        out += f"\nENVIAR_ARCHIVO: {shot}"
+    return out
+
+
+def listar_harnesses_disponibles() -> str:
+    """Lista los harnesses CLI disponibles en la PC (agy, claude, opencode)."""
+    info = agent_executor.listar_harnesses_disponibles()
+    return "Harnesses disponibles:\n" + "\n".join(
+        f"• {n}{' (default)' if m['por_defecto'] else ''}: {'INSTALADO' if m['instalado'] else 'No instalado'}"
+        for n, m in info.items()
+    )
+
+
+def ejecutar_tarea_segundo_plano(tarea: str, nombre_proyecto: str = "", harness: str = "agy") -> str:
+    """Lanza una tarea autónoma en segundo plano (hasta 3 paralelas) y avisa al terminar."""
+    target_dir = None
+    if nombre_proyecto and nombre_proyecto.strip():
+        try:
+            import project_manager
+            key_clean = nombre_proyecto.lower().strip()
+            for p in project_manager.list_projects():
+                if p["key"] in key_clean or key_clean in p["key"] or p["name"].lower() in key_clean:
+                    target_dir = p["directory"]
+                    break
+        except Exception:
+            pass
+    res = agent_executor.launch_background_task(task_description=tarea, work_dir=target_dir, harness=harness)
+    if not res.get("ok"):
+        return f"[ERROR: {res.get('error')}]"
+    return f"🚀 Tarea en segundo plano {res['job_id']} ({res['harness']}) iniciada. Te avisaré al terminar."
+
+
+def listar_tareas_segundo_plano() -> str:
+    """Muestra las tareas paralelas en segundo plano activas y recientes."""
+    jobs = agent_executor.list_jobs(limit=10)
+    if not jobs:
+        return "No hay tareas en segundo plano registradas."
+    return "Tareas:\n" + "\n".join(f"• {j['job_id']} [{j['status']}] ({j['harness']}): {j['task'][:70]}" for j in jobs)
+
+
+def cancelar_tarea_segundo_plano(job_id: str) -> str:
+    """Cancela una tarea puntual en segundo plano por su job_id."""
+    return f"🛑 Tarea {job_id} cancelada." if agent_executor.cancel_job(job_id.strip()) else f"No encontrada: {job_id}"
+
+
+def programar_tarea_recurrente(
+    nombre: str,
+    tipo_horario: str,
+    contenido: str,
+    tipo_accion: str = "reminder",
+    hora: str = "",
+    fecha_hora: str = "",
+    cada_minutos: int = 0,
+    dias_semana: str = "",
+) -> str:
+    """Programa un recordatorio o una tarea automática del agente."""
+    dias_list = [d.strip() for d in dias_semana.split(",") if d.strip()] if dias_semana else []
+    task = scheduler_manager.programar_tarea(
+        nombre=nombre, tipo_horario=tipo_horario, contenido=contenido, tipo_accion=tipo_accion,
+        hora=hora, fecha_hora=fecha_hora, cada_minutos=cada_minutos, dias_semana=dias_list,
+    )
+    return f"⏰ Tarea '{task['nombre']}' ({task['id']}) programada. Próxima: {task.get('next_run_at')}"
+
+
+def listar_agenda_programada() -> str:
+    """Lista las tareas programadas en la agenda."""
+    tasks = scheduler_manager.listar_tareas_programadas()
+    if not tasks:
+        return "No hay tareas programadas."
+    return "\n".join(f"• {t['id']} [{'ACTIVA' if t.get('activa') else 'PAUSADA'}] {t['nombre']} | Próx: {t.get('next_run_at')}" for t in tasks)
+
+
+def eliminar_tarea_de_agenda(task_id: str) -> str:
+    """Elimina una tarea programada de la agenda por su ID."""
+    _, msg = scheduler_manager.eliminar_tarea_programada(task_id.strip())
+    return msg
+
+
 # =============================================================================
 # MOTOR DEL AGENTE (Loop ReAct)
 # =============================================================================
@@ -1462,6 +1601,15 @@ class AgentEngine:
             escribir_en_google_doc,
             consultar_consumo_api,
             controlar_agy_remoto,
+            inspeccionar_formulario_web,
+            preparar_formulario_web,
+            listar_harnesses_disponibles,
+            ejecutar_tarea_segundo_plano,
+            listar_tareas_segundo_plano,
+            cancelar_tarea_segundo_plano,
+            programar_tarea_recurrente,
+            listar_agenda_programada,
+            eliminar_tarea_de_agenda,
             responder_con_audio,
             transcribir_archivo_multimedia,
             investigacion_profunda,

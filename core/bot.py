@@ -69,6 +69,8 @@ from agent_engine import (
     controlar_agy_remoto,
     PENDING_CONFIRMATIONS,
 )
+import agent_executor
+import scheduler_manager
 from agent_executor import cancel_running_tasks
 from memory_manager import resumir_memoria_personal
 from usage_tracker import obtener_resumen_consumo
@@ -152,6 +154,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "  • 📄 <b>Archivos y Documentos:</b> Búsqueda en Google Drive o OneDrive y envío directo a Telegram.\n"
         "  • ⚡ <b>Control del Sistema:</b> Estado de batería, CPU, RAM y capturas de pantalla al instante.\n\n"
         "<b>Comandos útiles:</b>\n"
+        "  • /tareas: Ver o cancelar tareas paralelas en segundo plano.\n"
+        "  • /agenda: Ver, pausar o eliminar tareas programadas.\n"
         "  • /remoto: Encender, apagar o ver estado de AGY Control Remoto.\n"
         "  • /memoria: Ver todo lo que el asistente recuerda sobre ti.\n"
         "  • /costo: Consultar consumo de tokens y costo estimado.\n"
@@ -383,6 +387,89 @@ async def remoto_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def _render_bg_jobs_view():
+    jobs = agent_executor.list_jobs(limit=8)
+    if not jobs:
+        return "📋 <b>Tareas en segundo plano:</b>\nNo hay tareas registradas en esta sesión.", None
+    lines = ["📋 <b>Tareas en segundo plano:</b>\n"]
+    buttons = []
+    for j in jobs:
+        icon = "🔄" if j["status"] == "running" else ("✅" if j["status"] == "done" else "🛑")
+        lines.append(f"{icon} <code>{j['job_id']}</code> [{j['harness']}] — {j['task'][:55]}")
+        if j["status"] == "running":
+            buttons.append([InlineKeyboardButton(f"🛑 Cancelar {j['job_id']}", callback_data=f"bg_cancel:{j['job_id']}")])
+    buttons.append([InlineKeyboardButton("🔄 Actualizar", callback_data="bg_refresh")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+async def tareas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Comando /tareas o /jobs para ver/cancelar ejecuciones paralelas en segundo plano."""
+    user = update.effective_user
+    if not is_authorized(user.id):
+        return
+    txt, markup = _render_bg_jobs_view()
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+def _render_agenda_view():
+    tasks = scheduler_manager.listar_tareas_programadas()
+    if not tasks:
+        return "📅 <b>Agenda de tareas programadas:</b>\nNo tienes tareas programadas.", None
+    lines = ["📅 <b>Agenda de tareas programadas:</b>\n"]
+    buttons = []
+    for t in tasks[:12]:
+        icon = "🟢" if t.get("activa") else "⏸️"
+        nxt = t.get("next_run_at") or "Pausada"
+        lines.append(f"{icon} <b>{t['nombre']}</b> (<code>{t['id']}</code>)\n   {t['tipo_horario']} | Próx: <code>{nxt}</code>")
+        buttons.append([
+            InlineKeyboardButton(f"⏯️ {t['id']}", callback_data=f"sch_toggle:{t['id']}"),
+            InlineKeyboardButton(f"🗑️ {t['id']}", callback_data=f"sch_del:{t['id']}"),
+        ])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+async def agenda_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Comando /agenda o /programadas para gestionar el scheduler ligero."""
+    user = update.effective_user
+    if not is_authorized(user.id):
+        return
+    txt, markup = _render_agenda_view()
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+def _extract_attached_files_from_text(text: str):
+    """Separa líneas ENVIAR_ARCHIVO: del texto limpio."""
+    files = []
+    clean_lines = []
+    for line in (text or "").splitlines():
+        if "ENVIAR_ARCHIVO:" in line:
+            cand = line.split("ENVIAR_ARCHIVO:", 1)[1].strip().strip("[]'\"`*")
+            if os.path.exists(cand) and cand not in files:
+                files.append(cand)
+        else:
+            clean_lines.append(line)
+    return "\n".join(clean_lines).strip(), files
+
+
+async def _send_files_to_chat(bot_instance, chat_id: int, files_to_send: list):
+    """Envía archivos o fotos por chat_id (usado por notificaciones de fondo y scheduler)."""
+    for file_path in files_to_send:
+        if not os.path.exists(file_path):
+            continue
+        file_name = os.path.basename(file_path)
+        low_path = file_path.lower()
+        size_mb = os.path.getsize(file_path) / (1024 * 1024)
+        try:
+            if low_path.endswith((".png", ".jpg", ".jpeg", ".webp")) and size_mb < 10:
+                with open(file_path, "rb") as ph:
+                    await bot_instance.send_photo(chat_id=chat_id, photo=ph, caption=f"📷 <code>{file_name}</code>", parse_mode=ParseMode.HTML)
+            else:
+                with open(file_path, "rb") as doc:
+                    await bot_instance.send_document(chat_id=chat_id, document=doc, filename=file_name, caption=f"📎 <code>{file_name}</code>", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.error(f"Error enviando archivo {file_name} al chat {chat_id}: {e}")
+
+
 async def send_confirmation_prompt(update: Update, user_id: int, pending_conf: dict):
     """Envía botones de confirmación para una acción sensible."""
     if not pending_conf:
@@ -574,7 +661,10 @@ async def handle_confirmation_callback(update: Update, context: ContextTypes.DEF
         action_id = data.split(":", 1)[1]
         PENDING_USER_CONFIRM.pop(user_id, None)
         res = await asyncio.to_thread(ejecutar_accion_confirmada, action_id)
-        await query.edit_message_text(f"✅ <b>Acción confirmada:</b>\n{res}", parse_mode=ParseMode.HTML)
+        clean_res, files_out = _extract_attached_files_from_text(res)
+        await query.edit_message_text(f"✅ <b>Acción confirmada:</b>\n{clean_res}", parse_mode=ParseMode.HTML)
+        if files_out:
+            await _send_files_to_chat(context.bot, query.message.chat_id, files_out)
     elif data.startswith("cancel_conf:"):
         action_id = data.split(":", 1)[1]
         PENDING_CONFIRMATIONS.pop(action_id, None)
@@ -592,6 +682,27 @@ async def handle_confirmation_callback(update: Update, context: ContextTypes.DEF
         except Exception as e:
             if "message is not modified" not in str(e).lower():
                 logger.warning(f"Error actualizando panel AGY remoto: {e}")
+    elif data.startswith("bg_cancel:"):
+        jid = data.split(":", 1)[1]
+        agent_executor.cancel_job(jid)
+        txt, markup = _render_bg_jobs_view()
+        await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+    elif data == "bg_refresh":
+        txt, markup = _render_bg_jobs_view()
+        try:
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+    elif data.startswith("sch_toggle:"):
+        tid = data.split(":", 1)[1]
+        scheduler_manager.alternar_tarea_programada(tid)
+        txt, markup = _render_agenda_view()
+        await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
+    elif data.startswith("sch_del:"):
+        tid = data.split(":", 1)[1]
+        scheduler_manager.eliminar_tarea_programada(tid)
+        txt, markup = _render_agenda_view()
+        await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 def _parse_pin_and_search(text: str):
@@ -732,7 +843,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if low_txt in ("si", "sí", "confirma", "confirmar", "dale", "ok", "hazlo", "procede", "yes"):
             PENDING_USER_CONFIRM.pop(user.id, None)
             res = await asyncio.to_thread(ejecutar_accion_confirmada, action_id)
-            await update.message.reply_text(f"✅ <b>Acción confirmada:</b>\n{res}", parse_mode=ParseMode.HTML)
+            clean_res, files_out = _extract_attached_files_from_text(res)
+            await update.message.reply_text(f"✅ <b>Acción confirmada:</b>\n{clean_res}", parse_mode=ParseMode.HTML)
+            if files_out:
+                await send_attached_files(update, files_out)
             return
         elif low_txt in ("no", "cancelar", "cancela", "abortar"):
             PENDING_CONFIRMATIONS.pop(action_id, None)
@@ -910,6 +1024,61 @@ def main():
     log_print(f"🔒 Usuario autorizado: {ALLOWED_USER_ID}")
     log_print("=" * 60)
 
+    scheduler_task_holder = {"task": None}
+
+    async def _post_init(application):
+        loop = asyncio.get_running_loop()
+
+        async def _notify_bg_job(job_dict):
+            status_icon = "✅" if job_dict.get("status") == "done" else ("🛑" if job_dict.get("status") == "cancelled" else "⚠️")
+            res_txt = (job_dict.get("result_text") or "").strip()[:3500]
+            msg = (
+                f"{status_icon} <b>Tarea en segundo plano finalizada</b> "
+                f"(<code>{job_dict.get('job_id')}</code> | <code>{job_dict.get('harness')}</code>):\n\n"
+                f"{res_txt}"
+            )
+            try:
+                await application.bot.send_message(chat_id=ALLOWED_USER_ID, text=msg, parse_mode=ParseMode.HTML)
+            except Exception:
+                await application.bot.send_message(chat_id=ALLOWED_USER_ID, text=strip_all_markdown(msg))
+            if job_dict.get("files"):
+                await _send_files_to_chat(application.bot, ALLOWED_USER_ID, job_dict["files"])
+
+        def _thread_safe_notifier(job_dict):
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(_notify_bg_job(job_dict)))
+
+        agent_executor.set_completion_notifier(_thread_safe_notifier)
+
+        async def _send_sched_confirmation(chat_id: int, pending_conf: dict):
+            action_id = pending_conf["id"]
+            PENDING_USER_CONFIRM[ALLOWED_USER_ID] = action_id
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Sí, confirmar", callback_data=f"confirm:{action_id}"),
+                InlineKeyboardButton("❌ Cancelar", callback_data=f"cancel_conf:{action_id}"),
+            ]])
+            await application.bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ <b>Confirmación requerida:</b> {pending_conf['titulo']}\n• {pending_conf['resumen']}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+
+        scheduler_task_holder["task"] = asyncio.create_task(
+            scheduler_manager.scheduler_loop(
+                bot_instance=application.bot,
+                chat_id=ALLOWED_USER_ID,
+                run_agent_fn=agent.run_task,
+                send_confirmation_fn=_send_sched_confirmation,
+                send_files_fn=_send_files_to_chat,
+            )
+        )
+
+    async def _post_shutdown(application):
+        agent_executor.set_completion_notifier(None)
+        t = scheduler_task_holder.get("task")
+        if t and not t.done():
+            t.cancel()
+
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
@@ -917,6 +1086,8 @@ def main():
         .read_timeout(60.0)
         .write_timeout(60.0)
         .pool_timeout(30.0)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
 
@@ -926,6 +1097,10 @@ def main():
     app.add_handler(CommandHandler("consumo", costo_command))
     app.add_handler(CommandHandler("remoto", remoto_command))
     app.add_handler(CommandHandler("agyremoto", remoto_command))
+    app.add_handler(CommandHandler("tareas", tareas_command))
+    app.add_handler(CommandHandler("jobs", tareas_command))
+    app.add_handler(CommandHandler("agenda", agenda_command))
+    app.add_handler(CommandHandler("programadas", agenda_command))
     app.add_handler(CommandHandler("proyecto", proyecto_command))
     app.add_handler(CommandHandler("proyectos", proyecto_command))
     app.add_handler(CommandHandler("cancelar", cancel_command))

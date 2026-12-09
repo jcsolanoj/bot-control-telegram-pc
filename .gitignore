@@ -16,6 +16,8 @@ chat_history.json
 user_profile.json
 project_sessions.json
 usage_stats.json
+scheduled_tasks.json
+core/scheduled_tasks.json
 
 # Archivos de Registro y Logs
 *.log

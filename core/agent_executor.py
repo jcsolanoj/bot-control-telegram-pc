@@ -174,7 +174,7 @@ def _build_harness_command(
     if h == "claude":
         return [exe_path, "-p", task_description, "--permission-mode", "bypassPermissions", "--output-format", "text"]
     if h == "opencode":
-        return [exe_path, "run", task_description]
+        return [exe_path, "run", "--archived", "--auto", task_description]
     # Default: agy
     cmd = [
         exe_path,
